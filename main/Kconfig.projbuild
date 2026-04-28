@@ -1,0 +1,11 @@
+menu "LyraT V4.3 BT sink example"
+
+    config A1S_DAC_TONE_SELFTEST
+        bool "Boot: play flash MP3 tone (DAC / I2S / PA path check)"
+        default n
+        help
+            Plays a short built-in tone (flash, same assets as pipeline_flash_tone)
+            through tone_stream -> mp3_decoder -> I2S -> ES8388 before A2DP pipeline.
+            Enable when debugging silence: if you hear the beep, DAC path is OK.
+
+endmenu
