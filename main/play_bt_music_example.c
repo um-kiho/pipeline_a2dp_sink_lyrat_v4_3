@@ -5,6 +5,7 @@
 #include "esp_bt_device.h"
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
+#include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_a2dp_api.h"
@@ -36,6 +37,9 @@
 static const char *TAG = "LYRAT_BT_SINK";
 /** Classic BT friendly name (phone: Settings / Bluetooth / pair new device). */
 #define BT_A2DP_DEVICE_NAME "ESP32-LyraT-BT"
+/* Custom jack detect wiring: GPIO39 is shared with MODE key by default on LyraT V4.3. */
+#define A1S_HP_DETECT_GPIO GPIO_NUM_39
+#define A1S_HP_INSERT_LEVEL 0
 
 static esp_periph_handle_t bt_periph = NULL;
 static audio_hal_handle_t s_a1s_codec_hal;
@@ -43,11 +47,55 @@ static audio_hal_handle_t s_a1s_codec_hal;
 static int s_bt_music_sr = 44100;
 static int s_bt_music_bits = 16;
 static int s_bt_music_ch = 2;
+static bool s_a1s_hp_inserted;
 
 static void a1s_codec_boost_volume(void)
 {
     if (s_a1s_codec_hal) {
         (void)audio_hal_set_volume(s_a1s_codec_hal, AUDIO_HAL_VOL_DEFAULT);
+    }
+}
+
+static void a1s_set_pa_from_hp_state(bool inserted)
+{
+    if (!s_a1s_codec_hal) {
+        return;
+    }
+    esp_err_t e = audio_hal_enable_pa(s_a1s_codec_hal, !inserted);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "audio_hal_enable_pa(%d) failed: %s", (int)!inserted, esp_err_to_name(e));
+        return;
+    }
+    ESP_LOGI(TAG, "Headphone %s -> AMP_PA %s",
+             inserted ? "inserted" : "removed",
+             inserted ? "OFF" : "ON");
+}
+
+static void a1s_hp_detect_task(void *arg)
+{
+    (void)arg;
+    int last = gpio_get_level(A1S_HP_DETECT_GPIO);
+    s_a1s_hp_inserted = (last == A1S_HP_INSERT_LEVEL);
+    a1s_set_pa_from_hp_state(s_a1s_hp_inserted);
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(30));
+        int lv = gpio_get_level(A1S_HP_DETECT_GPIO);
+        if (lv == last) {
+            continue;
+        }
+        /* Small debounce for jack mechanical bounce. */
+        vTaskDelay(pdMS_TO_TICKS(40));
+        int stable = gpio_get_level(A1S_HP_DETECT_GPIO);
+        if (stable != lv) {
+            continue;
+        }
+        last = stable;
+        bool inserted = (stable == A1S_HP_INSERT_LEVEL);
+        if (inserted != s_a1s_hp_inserted) {
+            s_a1s_hp_inserted = inserted;
+            a1s_set_pa_from_hp_state(inserted);
+        }
     }
 }
 
@@ -382,6 +430,18 @@ void app_main(void)
     audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_DECODE, AUDIO_HAL_CTRL_START);
     a1s_codec_boost_volume();
 
+    gpio_config_t hp_cfg = {
+        .pin_bit_mask = (1ULL << A1S_HP_DETECT_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&hp_cfg));
+    if (xTaskCreate(a1s_hp_detect_task, "a1s_hp_det", 2048, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "a1s_hp_det task create failed; PA auto-switch disabled");
+    }
+
 #if CONFIG_A1S_DAC_TONE_SELFTEST
     a1s_dac_tone_selftest();
 #endif
@@ -438,11 +498,38 @@ void app_main(void)
     audio_board_key_init(set);
 
     ESP_LOGI(TAG, "[ 5.1 ] Create and start input key service");
-    input_key_service_info_t input_key_info[] = INPUT_KEY_DEFAULT_INFO();
+    /* Exclude MODE key because GPIO39 is repurposed for headphone detect. */
+    input_key_service_info_t input_key_info[] = {
+        {
+            .type = PERIPH_ID_BUTTON,
+            .user_id = INPUT_KEY_USER_ID_REC,
+            .act_id = BUTTON_REC_ID,
+        },
+        {
+            .type = PERIPH_ID_TOUCH,
+            .user_id = INPUT_KEY_USER_ID_SET,
+            .act_id = BUTTON_SET_ID,
+        },
+        {
+            .type = PERIPH_ID_TOUCH,
+            .user_id = INPUT_KEY_USER_ID_PLAY,
+            .act_id = BUTTON_PLAY_ID,
+        },
+        {
+            .type = PERIPH_ID_TOUCH,
+            .user_id = INPUT_KEY_USER_ID_VOLUP,
+            .act_id = BUTTON_VOLUP_ID,
+        },
+        {
+            .type = PERIPH_ID_TOUCH,
+            .user_id = INPUT_KEY_USER_ID_VOLDOWN,
+            .act_id = BUTTON_VOLDOWN_ID,
+        },
+    };
     input_key_service_cfg_t input_cfg = INPUT_KEY_SERVICE_DEFAULT_CONFIG();
     input_cfg.handle = set;
     periph_service_handle_t input_ser = input_key_service_create(&input_cfg);
-    input_key_service_add_key(input_ser, input_key_info, INPUT_KEY_NUM);
+    input_key_service_add_key(input_ser, input_key_info, (int)(sizeof(input_key_info) / sizeof(input_key_info[0])));
     periph_service_set_callback(input_ser, input_key_service_cb, NULL);
 
     ESP_LOGI(TAG, "[5.2] Create Bluetooth peripheral");
